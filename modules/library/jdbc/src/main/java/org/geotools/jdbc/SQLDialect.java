@@ -305,6 +305,16 @@ public abstract class SQLDialect {
             throws SQLException {}
 
     /**
+     * Allows the dialect to refine column metadata for virtual tables after JDBC result set metadata has been read.
+     *
+     * @param vtable The virtual table definition.
+     * @param metadata The column metadata object.
+     * @param cx The database connection, not to be closed.
+     */
+    public void handleVirtualTableColumnMetadata(VirtualTable vtable, ColumnMetadata metadata, Connection cx)
+            throws SQLException {}
+
+    /**
      * Registers the sql type to java type mappings that the dialect uses when reading and writing objects to and from
      * the database.
      *

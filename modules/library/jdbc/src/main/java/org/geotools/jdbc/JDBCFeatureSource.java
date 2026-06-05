@@ -889,6 +889,7 @@ public class JDBCFeatureSource extends ContentFeatureSource {
                         column.binding = store.getMapping(column.sqlType);
                     }
                 }
+                dialect.handleVirtualTableColumnMetadata(vtable, column, cx);
                 result.add(column);
             }
         } finally {

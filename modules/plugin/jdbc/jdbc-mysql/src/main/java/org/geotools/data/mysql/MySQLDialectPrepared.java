@@ -26,8 +26,10 @@ import java.util.Map;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.feature.type.AttributeDescriptor;
 import org.geotools.api.feature.type.GeometryDescriptor;
+import org.geotools.jdbc.ColumnMetadata;
 import org.geotools.jdbc.JDBCDataStore;
 import org.geotools.jdbc.PreparedStatementSQLDialect;
+import org.geotools.jdbc.VirtualTable;
 import org.geotools.util.factory.Hints;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
@@ -117,6 +119,12 @@ public class MySQLDialectPrepared extends PreparedStatementSQLDialect {
     @Override
     public void registerSqlTypeToClassMappings(Map<Integer, Class<?>> mappings) {
         delegate.registerSqlTypeToClassMappings(mappings);
+    }
+
+    @Override
+    public void handleVirtualTableColumnMetadata(VirtualTable vtable, ColumnMetadata metadata, Connection cx)
+            throws SQLException {
+        delegate.handleVirtualTableColumnMetadata(vtable, metadata, cx);
     }
 
     @Override

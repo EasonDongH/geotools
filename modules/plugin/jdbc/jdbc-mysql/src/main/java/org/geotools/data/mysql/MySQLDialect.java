@@ -25,14 +25,18 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.Map;
 import java.util.logging.Level;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import org.geotools.api.feature.simple.SimpleFeatureType;
 import org.geotools.api.feature.type.AttributeDescriptor;
 import org.geotools.api.feature.type.GeometryDescriptor;
 import org.geotools.api.referencing.FactoryException;
 import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
 import org.geotools.geometry.jts.Geometries;
+import org.geotools.jdbc.ColumnMetadata;
 import org.geotools.jdbc.JDBCDataStore;
 import org.geotools.jdbc.SQLDialect;
+import org.geotools.jdbc.VirtualTable;
 import org.geotools.referencing.CRS;
 import org.geotools.util.factory.Hints;
 import org.locationtech.jts.geom.Envelope;
@@ -46,7 +50,7 @@ import org.locationtech.jts.geom.MultiPolygon;
 import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.io.ParseException;
-import org.locationtech.jts.io.WKBReader;
+import org.locationtech.jts.io.WKTReader;
 
 /**
  * Delegate for {@link MySQLDialectBasic} and {@link MySQLDialectPrepared} which implements the common part of the api.
@@ -54,6 +58,9 @@ import org.locationtech.jts.io.WKBReader;
  * @author Justin Deoliveira, OpenGEO
  */
 public class MySQLDialect extends SQLDialect {
+    private static final String GEOMETRY_FROM_TEXT_FUNCTIONS =
+            "(?:st_)?(?:geom|geometry|point|linestring|polygon|multipoint|multilinestring|multipolygon|geometrycollection)fromtext";
+
     /** mysql spatial types */
     protected Integer POINT = Integer.valueOf(2001);
 
@@ -239,9 +246,9 @@ public class MySQLDialect extends SQLDialect {
     @Override
     public void encodeGeometryColumn(GeometryDescriptor gatt, String prefix, int srid, Hints hints, StringBuffer sql) {
         if (this.usePreciseSpatialOps) {
-            sql.append("ST_asWKB(");
+            sql.append("ST_AsText(");
         } else {
-            sql.append("asWKB(");
+            sql.append("AsText(");
         }
         encodeColumnName(prefix, gatt.getLocalName(), sql);
         sql.append(")");
@@ -265,7 +272,7 @@ public class MySQLDialect extends SQLDialect {
                 //                    ST_SRID(geom)
                 //                )
                 //            ) FROM `road`
-                sql.append("ST_asWKB(ST_SRID(ST_Envelope(ST_SRID(");
+                sql.append("ST_AsText(ST_SRID(ST_Envelope(ST_SRID(");
                 encodeColumnName(null, geometryColumn, sql);
                 sql.append(",0)),ST_SRID(");
                 encodeColumnName(null, geometryColumn, sql);
@@ -273,12 +280,12 @@ public class MySQLDialect extends SQLDialect {
             } else {
                 // 5.6/5.7 has a different syntax for ST_SRID so we can't use the above
                 // also it doesn't care about projections
-                sql.append("ST_asWKB(ST_Envelope(");
+                sql.append("ST_AsText(ST_Envelope(");
                 encodeColumnName(null, geometryColumn, sql);
             }
         } else {
-            sql.append("asWKB(");
-            sql.append("envelope(");
+            sql.append("AsText(");
+            sql.append("Envelope(");
             encodeColumnName(null, geometryColumn, sql);
         }
         sql.append("))");
@@ -286,7 +293,10 @@ public class MySQLDialect extends SQLDialect {
 
     @Override
     public Envelope decodeGeometryEnvelope(ResultSet rs, int column, Connection cx) throws SQLException, IOException {
-        byte[] wkb = rs.getBytes(column);
+        String wkt = rs.getString(column);
+        if (wkt == null) {
+            return null;
+        }
 
         try {
             /**
@@ -295,11 +305,11 @@ public class MySQLDialect extends SQLDialect {
              * must override behavior and check for a geometry and not a polygon
              */
             // TODO: srid
-            Geometry geom = new WKBReader().read(wkb);
+            Geometry geom = new WKTReader().read(wkt);
 
             return geom.getEnvelopeInternal();
         } catch (ParseException e) {
-            String msg = "Error decoding wkb for envelope";
+            String msg = "Error decoding wkt for envelope";
             throw (IOException) new IOException(msg).initCause(e);
         }
     }
@@ -313,14 +323,14 @@ public class MySQLDialect extends SQLDialect {
             Connection cx,
             Hints hints)
             throws IOException, SQLException {
-        byte[] bytes = rs.getBytes(name);
-        if (bytes == null) {
+        String wkt = rs.getString(name);
+        if (wkt == null) {
             return null;
         }
         try {
-            return new WKBReader(factory).read(bytes);
+            return new WKTReader(factory).read(wkt);
         } catch (ParseException e) {
-            String msg = "Error decoding wkb";
+            String msg = "Error decoding wkt";
             throw (IOException) new IOException(msg).initCause(e);
         }
     }
@@ -349,6 +359,23 @@ public class MySQLDialect extends SQLDialect {
         mappings.put(MULTILINESTRING, MultiLineString.class);
         mappings.put(MULTIPOLYGON, MultiPolygon.class);
         mappings.put(GEOMETRY, Geometry.class);
+    }
+
+    @Override
+    public void handleVirtualTableColumnMetadata(VirtualTable vtable, ColumnMetadata metadata, Connection cx)
+            throws SQLException {
+        if (vtable == null || metadata == null || metadata.getBinding() == null) {
+            return;
+        }
+        if (!String.class.equals(metadata.getBinding())
+                || !isGeometryFromTextExpression(vtable.getSql(), metadata.getName())) {
+            return;
+        }
+        metadata.setBinding(Geometry.class);
+        Integer srid = getGeometryFromTextSrid(vtable.getSql(), metadata.getName());
+        if (srid != null && metadata.getSrid() != null && metadata.getSrid() < 0) {
+            metadata.setSrid(srid);
+        }
     }
 
     @Override
@@ -593,5 +620,29 @@ public class MySQLDialect extends SQLDialect {
     @Override
     public boolean canGroupOnGeometry() {
         return true;
+    }
+
+    private boolean isGeometryFromTextExpression(String sql, String columnName) {
+        return getGeometryFromTextMatcher(sql, columnName).find();
+    }
+
+    private Integer getGeometryFromTextSrid(String sql, String columnName) {
+        Matcher matcher = getGeometryFromTextMatcher(sql, columnName);
+        return matcher.find() && matcher.group(1) != null ? Integer.valueOf(matcher.group(1)) : null;
+    }
+
+    private Matcher getGeometryFromTextMatcher(String sql, String columnName) {
+        if (sql == null || columnName == null) {
+            return Pattern.compile("a^").matcher("");
+        }
+        String alias = Pattern.quote(columnName);
+        Pattern pattern = Pattern.compile(
+                "\\b"
+                        + GEOMETRY_FROM_TEXT_FUNCTIONS
+                        + "\\s*\\(.*?(?:,\\s*(\\d+)\\s*)?\\)\\s+(?:AS\\s+)?[`\"\\[]?"
+                        + alias
+                        + "[`\"\\]]?\\b",
+                Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+        return pattern.matcher(sql);
     }
 }
